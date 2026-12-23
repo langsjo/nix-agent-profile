@@ -6,22 +6,71 @@ let
   # fixed path. /tmp is private to the build sandbox.
   baseDir = "/tmp/nix-agent-profile-hook-check";
 
+  # Exists only while the check runs, unlike the store paths of the other commands.
+  # The space also exercises shell quoting of the command path.
+  runtimeCommand = "/tmp/nix-agent-profile hook command";
+
   mkHook =
-    threadIdEnvVars:
+    threadIdCommand:
     import ../lib/mkHook.nix {
       inherit
         pkgs
         lib
         baseDir
-        threadIdEnvVars
+        threadIdCommand
         ;
     };
 
-  hook = mkHook [ "T3CODE_THREAD_ID" ];
-  priorityHook = mkHook [
-    "PRIMARY_TID"
-    "SECONDARY_TID"
-  ];
+  threadIdCommands = {
+    default = pkgs.writeShellScript "test-default-tid" ''
+      printf '%s\n' "''${T3CODE_THREAD_ID:-}"
+    '';
+    # A directory whose executable is only known through meta.mainProgram.
+    priority = pkgs.writeShellApplication {
+      name = "test-priority-tid";
+      text = ''
+        printf '%s\n' "''${PRIMARY_TID:-''${SECONDARY_TID:-}}"
+      '';
+    };
+    workdir = pkgs.writeShellScript "test-workdir-tid" ''
+      printf '%s\n' "$PWD"
+    '';
+    multiline = pkgs.writeShellScript "test-multiline-tid" ''
+      printf 'line1\nline2\n'
+    '';
+    trailingNewlines = pkgs.writeShellScript "test-trailing-newlines-tid" ''
+      printf 'abc\n\n\n'
+    '';
+    onlyNewlines = pkgs.writeShellScript "test-only-newlines-tid" ''
+      printf '\n\n'
+    '';
+    storeString = "${pkgs.writeShellScript "test-store-string-tid" ''
+      printf 'store-string\n'
+    ''}";
+    runtimeString = runtimeCommand;
+    bashEnvProbe = pkgs.writeShellScript "test-bash-env-tid" ''
+      if [[ -z "''${BASH_ENV+x}" ]]; then
+        printf 'bash-env-unset\n'
+      else
+        printf 'bash-env-set\n'
+      fi
+    '';
+    failing = pkgs.writeShellScript "test-failing-tid" ''
+      printf 'partial-id\n'
+      printf 'failure noise\n' >&2
+      exit 1
+    '';
+    noisy = pkgs.writeShellScript "test-noisy-tid" ''
+      printf 'noise before\n' >&2
+      printf 'noisy-thread\n'
+      printf 'noise after\n' >&2
+    '';
+    stdinReader = pkgs.writeShellScript "test-stdin-tid" ''
+      printf 'stdin:%s\n' "$(${pkgs.coreutils}/bin/cat)"
+    '';
+    missing = "/nonexistent/nix-agent-profile-missing-cmd";
+  };
+  hooks = lib.mapAttrs (_name: mkHook) threadIdCommands;
 
   # A build has a single UID and cannot create foreign-owned directories below
   # the base directory. This library makes $FOREIGN_PATH look like one.
@@ -46,8 +95,10 @@ pkgs.runCommandCC "nix-agent-profile-hook-check"
     nativeBuildInputs = [ pkgs.shellcheck-minimal ];
   }
   ''
-    hook=${hook}
-    priority_hook=${priorityHook}
+    declare -A hooks=(
+      ${lib.concatStringsSep "\n  " (lib.mapAttrsToList (name: hook: "[${name}]=${hook}") hooks)}
+    )
+    hook="''${hooks[default]}"
     base=${baseDir}
     bash=${pkgs.bash}/bin/bash
     env=${pkgs.coreutils}/bin/env
@@ -100,6 +151,15 @@ pkgs.runCommandCC "nix-agent-profile-hook-check"
       check_silent "$label" BASH_ENV="$hook" "$@" "$bash" -e -u -o pipefail -c "$dump"
     }
 
+    # with_command NAME LABEL ARG...: runs one strict-mode shell with the hook for
+    # threadIdCommands.NAME active. ARGs are env options or VAR=VALUE.
+    with_command() {
+      local command_hook="''${hooks[$1]}" label="$2"
+      shift 2
+      check_silent "$label" "$@" BASH_ENV="$command_hook" PATH="$orig_path" \
+        "$bash" -e -u -o pipefail -c "$dump"
+    }
+
     # assert_active LABEL HASH [REST]: the profile is exported, and PATH is its
     # bin directory followed by REST.
     assert_active() {
@@ -127,6 +187,36 @@ pkgs.runCommandCC "nix-agent-profile-hook-check"
     tid=thread-1
     hash="$(hash_of "$tid")"
     reset_base
+
+    # Runs first because every other case hangs if the hook recurses. The wrapper
+    # stops a recursing hook at the second load.
+    section "BASH_ENV recursion"
+    loads="$work/bash-env-loads"
+    recursion_env="$work/recursion-env.sh"
+    cat >"$recursion_env" <<EOF
+    echo load >>"$loads"
+    mapfile -t _loads <"$loads"
+    (( \''${#_loads[@]} == 1 )) || exit 1
+    . "''${hooks[bashEnvProbe]}"
+    EOF
+    check_silent "bounded recursion" BASH_ENV="$recursion_env" PATH="$orig_path" \
+      "$bash" -e -u -o pipefail -c "$dump"
+    assert_eq "bounded recursion: BASH_ENV loads" "$(wc -l <"$loads")" 1
+    assert_active "bounded recursion" "$(hash_of bash-env-unset)"
+    with_command bashEnvProbe "BASH_ENV in the command"
+    assert_active "BASH_ENV in the command" "$(hash_of bash-env-unset)"
+    assert_eq "BASH_ENV in the calling shell" "''${seen[BASH_ENV]-<unset>}" "''${hooks[bashEnvProbe]}"
+
+    rm -f "$loads"
+    check_silent "readonly BASH_ENV does not run command" BASH_ENV="$recursion_env" PATH="$orig_path" \
+      "$bash" -e -u -o pipefail -c "readonly BASH_ENV; . \"''${hooks[bashEnvProbe]}\"; $dump"
+    assert_eq "readonly BASH_ENV: recursion wrapper loads" "$(wc -l <"$loads")" 1
+    assert_active "readonly BASH_ENV: initial load kept" "$(hash_of bash-env-unset)"
+    rm -f "$loads"
+    check_silent "readonly BASH_ENV stays inactive when uninitialized" PATH="$orig_path" \
+      "$bash" -e -u -o pipefail -c "BASH_ENV=\"$recursion_env\"; readonly BASH_ENV; . \"''${hooks[bashEnvProbe]}\"; $dump"
+    [[ ! -e "$loads" ]] || fail "readonly BASH_ENV executed the thread ID command"
+    assert_inactive "readonly BASH_ENV stays inactive when uninitialized"
 
     section "bash -c"
     check_silent "bash -c" BASH_ENV="$hook" PATH="$orig_path" T3CODE_THREAD_ID="$tid" \
@@ -168,21 +258,73 @@ pkgs.runCommandCC "nix-agent-profile-hook-check"
       assert_active "thread ID '$special'" "$special_hash"
     done
 
-    section "thread ID variable priority"
+    section "writeShellApplication command"
     priority() {
       local label="$1" expected="$2"
       shift 2
-      check_silent "$label" BASH_ENV="$priority_hook" PATH="$orig_path" "$@" \
-        "$bash" -e -u -o pipefail -c "$dump"
+      with_command priority "$label" "$@"
       assert_active "$label" "$(hash_of "$expected")"
     }
     priority "first variable wins" one PRIMARY_TID=one SECONDARY_TID=two
     priority "first variable unset" two SECONDARY_TID=two
     priority "first variable empty" two PRIMARY_TID= SECONDARY_TID=two
     priority "second variable empty" one PRIMARY_TID=one SECONDARY_TID=
-    check_silent "both variables empty" BASH_ENV="$priority_hook" PATH="$orig_path" \
-      PRIMARY_TID= SECONDARY_TID= "$bash" -e -u -o pipefail -c "$dump"
+    with_command priority "both variables empty" PRIMARY_TID= SECONDARY_TID=
     assert_inactive "both variables empty"
+
+    section "working directory command"
+    dir1="$work/project one"
+    dir2="$work/project-two"
+    mkdir -p "$dir1" "$dir2"
+    dir1_hash="$(hash_of "$dir1")"
+    dir2_hash="$(hash_of "$dir2")"
+    [[ "$dir1_hash" != "$dir2_hash" ]] || fail "both directories have the same hash"
+    with_command workdir "first directory" -C "$dir1"
+    assert_active "first directory" "$dir1_hash"
+    with_command workdir "second directory" -C "$dir2"
+    assert_active "second directory" "$dir2_hash"
+
+    workdir_env=(-C "$dir1" BASH_ENV="''${hooks[workdir]}" PATH="$orig_path")
+    check_silent "directory changed in subshell" "''${workdir_env[@]}" \
+      "$bash" -e -u -o pipefail -c "(cd '$dir2'; $bash -e -u -o pipefail -c '$dump')"
+    assert_active "directory changed in subshell" "$dir2_hash"
+    assert_eq "directory changed in subshell: cached ID" "''${seen[_NIX_AGENT_PROFILE_TID]-<unset>}" "$dir2"
+    assert_eq "directory changed in subshell: cached hash" "''${seen[_NIX_AGENT_PROFILE_HASH]-<unset>}" "$dir2_hash"
+    check_silent "directory unchanged after subshell" "''${workdir_env[@]}" \
+      "$bash" -e -u -o pipefail -c "(cd '$dir2'; $bash -c :); $bash -e -u -o pipefail -c '$dump'"
+    assert_active "directory unchanged after subshell" "$dir1_hash"
+
+    section "command output"
+    with_command multiline "multiline output"
+    assert_active "multiline output" "$(hash_of $'line1\nline2')"
+    assert_eq "multiline output: cached ID" "''${seen[_NIX_AGENT_PROFILE_TID]-<unset>}" $'line1\nline2'
+    with_command trailingNewlines "trailing newlines"
+    assert_active "trailing newlines" "$(hash_of abc)"
+    with_command onlyNewlines "only newlines"
+    assert_inactive "only newlines"
+
+    section "absolute path strings"
+    with_command storeString "store path string"
+    assert_active "store path string" "$(hash_of store-string)"
+    with_command runtimeString "runtime path before the command exists"
+    assert_inactive "runtime path before the command exists"
+    printf '%s\n' "#!$bash" "echo runtime-string" >${lib.escapeShellArg runtimeCommand}
+    chmod +x ${lib.escapeShellArg runtimeCommand}
+    with_command runtimeString "runtime path string"
+    assert_active "runtime path string" "$(hash_of runtime-string)"
+
+    section "command stdin"
+    check_silent "command stdin" BASH_ENV="''${hooks[stdinReader]}" PATH="$orig_path" \
+      "$bash" -e -u -o pipefail -c "IFS= read -r line; [[ \"\$line\" == input ]]; $dump" <<<input
+    assert_active "command stdin" "$(hash_of stdin:)"
+
+    section "failing and noisy commands"
+    with_command failing "failing command"
+    assert_inactive "failing command"
+    with_command noisy "noisy command"
+    assert_active "noisy command" "$(hash_of noisy-thread)"
+    with_command missing "missing command"
+    assert_inactive "missing command"
 
     section "nested shells"
     check_silent "three nested shells" BASH_ENV="$hook" PATH="$orig_path" T3CODE_THREAD_ID="$tid" \
@@ -381,7 +523,7 @@ pkgs.runCommandCC "nix-agent-profile-hook-check"
 
     section "script contents"
     code="$work/hook-code"
-    for script in "$hook" "$priority_hook"; do
+    for script in "''${hooks[@]}"; do
       [[ -f "$script" && "$script" == ${builtins.storeDir}/* ]] || fail "$script is not a store file"
       shellcheck --shell=bash "$script"
       grep -vE '^[[:space:]]*#' "$script" >"$code"

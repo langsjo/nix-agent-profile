@@ -11,7 +11,7 @@ let
 
   hookScript = import ../lib/mkHook.nix {
     inherit pkgs lib;
-    inherit (cfg) baseDir threadIdEnvVars;
+    inherit (cfg) baseDir threadIdCommand;
   };
 
   # The path is interpolated into PATH, a tmpfiles rule and a shell script, so
@@ -25,6 +25,21 @@ let
     // {
       description = "absolute path other than / without trailing slash, whitespace or special characters";
     };
+
+  # types.package also accepts store path strings and passes those without
+  # context to builtins.storePath, which pure evaluation forbids. The check
+  # leaves all strings to the path type.
+  threadIdCommandType =
+    types.either (types.addCheck types.package lib.isDerivation) (
+      types.addCheck types.path (path: builtins.match "/([^\n]*[^/\n])" (toString path) != null)
+    )
+    // {
+      description = "package or absolute path other than / without trailing slash or newlines";
+    };
+
+  defaultThreadIdCommand = pkgs.writeShellScript "nix-agent-profile-thread-id" ''
+    printf '%s\n' "''${T3CODE_THREAD_ID:-}"
+  '';
 
   # Returns null unless the input is an integer followed by m, h or d.
   durationToMinutes =
@@ -195,10 +210,24 @@ in
       '';
     };
 
-    threadIdEnvVars = mkOption {
-      type = types.listOf (types.strMatching "^[A-Za-z_][A-Za-z0-9_]*$");
-      default = [ "T3CODE_THREAD_ID" ];
-      description = "Environment variables that may hold the thread ID. The first non-empty one is used.";
+    threadIdCommand = mkOption {
+      type = threadIdCommandType;
+      default = defaultThreadIdCommand;
+      defaultText = lib.literalExpression ''
+        pkgs.writeShellScript "nix-agent-profile-thread-id" '''
+          printf '%s\n' "'''''${T3CODE_THREAD_ID:-}"
+        '''
+      '';
+      description = ''
+        Command that prints the ID of the current thread to stdout. Either a
+        package with `meta.mainProgram`, a derivation whose output is a single
+        executable file, or an absolute path to an executable.
+
+        The command runs without arguments each time a bash shell starts in a
+        configured service, with that shell's environment except `BASH_ENV`. If
+        it fails or prints nothing, no thread profile is activated. Its stderr
+        is discarded.
+      '';
     };
 
     maxIdleAge = mkOption {

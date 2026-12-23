@@ -54,13 +54,13 @@ let
     (builtins.tryEval (
       builtins.deepSeq (evalAgent { inherit baseDir; } { }).services.nix-agent-profile.baseDir true
     )).success;
-  acceptsThreadIdEnvVars =
-    threadIdEnvVars:
+  # seq rather than deepSeq, which would recurse through a derivation's attributes.
+  acceptsThreadIdSettings =
+    settings:
     (builtins.tryEval (
-      builtins.deepSeq
-        (evalAgent { inherit threadIdEnvVars; } { }).services.nix-agent-profile.threadIdEnvVars
-        true
+      builtins.seq (evalAgent settings { }).services.nix-agent-profile.threadIdCommand true
     )).success;
+  acceptsThreadIdCommand = threadIdCommand: acceptsThreadIdSettings { inherit threadIdCommand; };
   acceptsReadOnlyOverride =
     (builtins.tryEval (
       builtins.deepSeq
@@ -140,6 +140,16 @@ let
       !hasPackage (evalAgent { installPackage = false; } { });
     "package-provided service with wantedBy: assertions pass" = passes packageProvidedService;
     "serviceEnvironment is read-only" = !acceptsReadOnlyOverride;
+
+    "threadIdCommand default is accepted" = acceptsThreadIdSettings { };
+    "threadIdCommand writeShellScript is accepted" = acceptsThreadIdCommand scriptCommand;
+    "threadIdCommand writeShellApplication is accepted" = acceptsThreadIdCommand applicationCommand;
+    "threadIdCommand Nix path is accepted" = acceptsThreadIdCommand ./module.nix;
+    "threadIdCommand store path string is accepted" = acceptsThreadIdCommand "${scriptCommand}";
+    "threadIdCommand contextless store path string evaluates in pure mode" =
+      isHook "${(customEnvironment (builtins.unsafeDiscardStringContext "${scriptCommand}")).BASH_ENV}";
+    "threadIdCommand absolute path string is accepted" =
+      acceptsThreadIdCommand "/run/current-system/sw/bin/pwd";
   }
   // lib.listToAttrs (
     map (age: lib.nameValuePair "maxIdleAge ${age} is rejected" (!acceptsMaxIdleAge age)) [
@@ -164,11 +174,20 @@ let
       "/run/../etc"
     ]
     ++
-      map (var: lib.nameValuePair "threadIdEnvVars ${var} is rejected" (!acceptsThreadIdEnvVars [ var ]))
+      map
+        (
+          command:
+          lib.nameValuePair "threadIdCommand ${builtins.toJSON command} is rejected" (
+            !acceptsThreadIdCommand command
+          )
+        )
         [
-          "1BAD"
-          "BAD-NAME"
           ""
+          "relative/cmd"
+          "/"
+          "/dir/"
+          "echo hi"
+          "/foo\nbar"
         ]
   );
   failedEvalChecks = lib.attrNames (lib.filterAttrs (_name: ok: !ok) evalChecks);
@@ -178,6 +197,24 @@ let
   loginBaseDir = "/tmp/nix-agent-profile-module-check";
   login = evalAgent { baseDir = loginBaseDir; } { };
   loginEnvironment = login.services.nix-agent-profile.serviceEnvironment;
+
+  scriptCommand = pkgs.writeShellScript "script-thread-id" ''
+    printf 'script:%s\n' "$CUSTOM_ID"
+  '';
+  applicationCommand = pkgs.writeShellApplication {
+    name = "application-thread-id";
+    text = ''
+      printf 'application:%s\n' "$CUSTOM_ID"
+    '';
+  };
+  customEnvironment =
+    threadIdCommand:
+    (evalAgent {
+      baseDir = loginBaseDir;
+      inherit threadIdCommand;
+    } { }).systemd.services.my-agent.environment;
+  scriptEnvironment = customEnvironment scriptCommand;
+  applicationEnvironment = customEnvironment applicationCommand;
 
   # Runs a command with a UNIX socket on stdin to exercise bash's rshd mode.
   socketStdinRunner = pkgs.writeText "socket-stdin.c" ''
@@ -210,6 +247,7 @@ pkgs.runCommandCC "nix-agent-profile-module-check"
     failedEvalChecks = lib.concatLines failedEvalChecks;
     cleanup = cleanupService.serviceConfig.ExecStart;
     loginProfile = login.environment.etc.profile.source;
+    defaultThreadIdCommand = default.services.nix-agent-profile.threadIdCommand;
   }
   ''
     fail() {
@@ -224,6 +262,31 @@ pkgs.runCommandCC "nix-agent-profile-module-check"
 
     section "cleanup script shellcheck"
     shellcheck "$cleanup"
+
+    section "default thread ID command"
+    [[ "$defaultThreadIdCommand" == ${builtins.storeDir}/* ]] \
+      || fail "$defaultThreadIdCommand is not a store path"
+    [[ -f "$defaultThreadIdCommand" && -x "$defaultThreadIdCommand" ]] \
+      || fail "$defaultThreadIdCommand is not an executable file"
+    shellcheck "$defaultThreadIdCommand"
+    [[ "$(T3CODE_THREAD_ID=thread-1 "$defaultThreadIdCommand")" == thread-1 ]] \
+      || fail "the default command does not print T3CODE_THREAD_ID"
+    [[ -z "$(env -u T3CODE_THREAD_ID "$defaultThreadIdCommand")" ]] \
+      || fail "the default command prints an ID without T3CODE_THREAD_ID"
+
+    section "custom thread ID commands"
+    # check_custom EXPECTED_ID SHELL BASH_ENV
+    check_custom() {
+      local id_hash custom_profile
+      id_hash="$(printf '%s' "$1" | sha256sum | cut -c1-32)"
+      custom_profile="${loginBaseDir}/$(id -u)/$id_hash/profile"
+      env -i PATH=/orig/bin CUSTOM_ID=thread-1 SHELL="$2" BASH_ENV="$3" \
+        "$2" -c 'printf "%s\n" "$NIX_AGENT_PROFILE_PATH" "$PATH"' >"$TMPDIR/custom"
+      printf '%s\n' "$custom_profile" "$custom_profile/bin:/orig/bin" \
+        | diff - "$TMPDIR/custom" || fail "wrong environment for thread ID '$1'"
+    }
+    check_custom script:thread-1 ${scriptEnvironment.SHELL} ${scriptEnvironment.BASH_ENV}
+    check_custom application:thread-1 ${applicationEnvironment.SHELL} ${applicationEnvironment.BASH_ENV}
 
     section "login shell with the generated /etc/profile"
     mkdir -p "$TMPDIR/home"

@@ -72,6 +72,21 @@ their environment. To set them yourself, disable the injection and merge `servic
 
 Evaluation fails if a listed service is not defined or lacks these variables.
 
+`threadIdCommand` is the executable that prints the thread ID. For example, to use `MY_AGENT_ID` and
+fall back to one profile per working directory:
+
+```nix
+{ pkgs, ... }:
+{
+  services.nix-agent-profile.threadIdCommand = pkgs.writeShellScript "thread-id" ''
+    printf '%s\n' "''${MY_AGENT_ID:-$PWD}"
+  '';
+}
+```
+
+The command runs without arguments each time a shell loads the hook, so it should be fast. Use
+absolute store paths for the tools it calls, or `pkgs.writeShellApplication` with `runtimeInputs`.
+
 Options under `services.nix-agent-profile`:
 
 | Option | Default | Description |
@@ -83,7 +98,7 @@ Options under `services.nix-agent-profile`:
 | `injectIntoServices` | `true` | Set `serviceEnvironment` on the listed services. |
 | `serviceEnvironment` | read-only | The `SHELL` and `BASH_ENV` values that activate the hook. |
 | `baseDir` | `"/run/nix-agent-profile"` | Directory that holds all thread profiles. |
-| `threadIdEnvVars` | `[ "T3CODE_THREAD_ID" ]` | Variables that may hold the thread ID. The first non-empty one is used. |
+| `threadIdCommand` | script that prints `$T3CODE_THREAD_ID` | Executable that prints the thread ID: a package with `meta.mainProgram`, a single-file derivation, or an absolute path. Arguments are not supported. |
 | `maxIdleAge` | `"3d"` | Idle time before a thread's profile is deleted: a positive integer followed by `m`, `h` or `d`. |
 | `cleanupSchedule` | `"00/8:00"` | When to run the cleanup, as a systemd calendar expression. |
 
@@ -100,18 +115,21 @@ Under normal systemd services this still activates the hook via `/etc/bashrc` an
 but if a service starts through a login shell that `exec`s the agent (leaving `__ETC_PROFILE_DONE=1`
 with `SHLVL=0`), launch the agent directly from systemd or set `SHLVL=1` in the service environment.
 
-For each shell with a thread ID in its environment, the hook:
+In each of these shells, the hook runs `threadIdCommand` with `BASH_ENV` unset and stderr discarded.
+Its stdout, without trailing newlines, is the thread ID. If the command succeeds and the ID is not
+empty, the hook:
 
 - Sets `NIX_AGENT_PROFILE_PATH` to `<baseDir>/<uid>/<hash>/profile`, where `<hash>` is the first 32
-  hexadecimal characters of the thread ID's SHA-256 hash. The hash is cached in the environment for
-  nested shells.
+  hexadecimal characters of the thread ID's SHA-256 hash. The ID and hash are cached in the
+  environment, so nested shells with the same ID do not compute the hash again.
 - Moves the profile's `bin` directory to the front of `PATH`, without duplicates.
 - Updates the thread directory's modification time if the directory exists. The hook never creates
   directories.
 
-The hook prints nothing and does not change the exit status. Without a thread ID, or if the UID or
-thread directory is a symlink, not a directory, or owned by another user, it leaves the environment
-unchanged.
+The hook prints nothing and does not change the exit status. If `threadIdCommand` fails or prints
+nothing, the hook leaves the environment unchanged. It does not activate a profile whose UID or
+thread directory is a symlink, not a directory, or owned by another user. If another thread's profile
+is active in that case, the hook removes it from the environment.
 
 ## Cleanup
 

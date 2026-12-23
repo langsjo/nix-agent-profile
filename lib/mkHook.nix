@@ -5,21 +5,31 @@
   pkgs,
   lib,
   baseDir,
-  threadIdEnvVars,
+  threadIdCommand,
 }:
+let
+  mainProgram = threadIdCommand.meta.mainProgram or null;
+  threadIdExe =
+    if lib.isDerivation threadIdCommand && lib.isString mainProgram && mainProgram != "" then
+      lib.getExe threadIdCommand
+    else
+      "${threadIdCommand}";
+in
 pkgs.writeText "nix-agent-profile-env.sh" ''
   _nix_agent_profile_run() {
-    local _var _tid="" _hash="" _hash_line _dir
+    local _tid="" _hash="" _hash_line _dir
     local _base_dir=${lib.escapeShellArg baseDir}
-    local -a _vars=(${lib.escapeShellArgs threadIdEnvVars})
 
-    for _var in "''${_vars[@]+"''${_vars[@]}"}"; do
-      _tid="''${!_var:-}"
-      if [[ -n "$_tid" ]]; then
-        break
-      fi
-    done
-    if [[ -z "$_tid" || -z "''${EUID:-}" ]]; then
+    if [[ -z "''${EUID:-}" ]]; then
+      return 0
+    fi
+
+    # The command may itself be a bash script, which would source this hook
+    # recursively if it inherited BASH_ENV, so it must not run if the unset
+    # fails. Its stdin is empty because the real one belongs to the shell that
+    # sources the hook.
+    _tid="$({ unset BASH_ENV && ${lib.escapeShellArg threadIdExe}; } </dev/null 2>/dev/null)" || return 0
+    if [[ -z "$_tid" ]]; then
       return 0
     fi
 
