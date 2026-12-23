@@ -137,10 +137,13 @@ pkgs.runCommand "nix-agent-profile-cli-check"
       expect_error "$args with an empty path" env NIX_AGENT_PROFILE_PATH= nix-agent-profile $args
       grep -q NIX_AGENT_PROFILE_PATH "$err_file" || fail "$args: error does not name the variable"
     done
-    for bad_path in "relative/profile" "/" "///"; do
+    for bad_path in "relative/profile" "/" "///" "/profile" "/a/profile" "/a/profile///"; do
       expect_error "invalid path '$bad_path'" env NIX_AGENT_PROFILE_PATH="$bad_path" nix-agent-profile list
       grep -q NIX_AGENT_PROFILE_PATH "$err_file" || fail "invalid path '$bad_path': missing var name"
     done
+    expect_error "--option foo --help does not bypass NIX_AGENT_PROFILE_PATH" \
+      nix-agent-profile list --option foo --help
+    grep -q NIX_AGENT_PROFILE_PATH "$err_file" || fail "--option foo --help: bypassed profile check"
 
     section "--profile override and subcommand help"
     use_profile override
@@ -152,13 +155,19 @@ pkgs.runCommand "nix-agent-profile-cli-check"
     expect_error "--profile after --" nix-agent-profile list --option foo -- --profile "$other"
     [[ ! -e "$other" && ! -L "$other" ]] || fail "--profile override was used"
     expect_ok "add --help does not create directories" nix-agent-profile add --help
-    [[ ! -e "$uid_dir" && ! -e "$thread_dir" ]] || fail "add --help created profile directories"
+    expect_ok "add -h translates to --help" nix-agent-profile add -h
+    [[ ! -e "$uid_dir" && ! -e "$thread_dir" ]] || fail "add --help/-h created profile directories"
 
-    section "list on a missing profile"
+    section "list and mutating subcommands on a missing profile"
     use_profile list
     expect_ok "list" nix-agent-profile list
     [[ ! -s "$out_file" ]] || fail "list: unexpected stdout: $(cat "$out_file")"
     [[ ! -e "$uid_dir" ]] || fail "list created $uid_dir"
+    for cmd in "remove tool-a" "upgrade" "rollback" "wipe-history"; do
+      # shellcheck disable=SC2086
+      capture nix-agent-profile $cmd
+      [[ ! -e "$uid_dir" && ! -e "$thread_dir" ]] || fail "$cmd created directories on missing profile"
+    done
     mkdir -m 700 "$uid_dir"
     expect_ok "list with a uid directory" nix-agent-profile list
     [[ ! -s "$out_file" ]] || fail "list: unexpected stdout: $(cat "$out_file")"
@@ -208,7 +217,7 @@ pkgs.runCommand "nix-agent-profile-cli-check"
       assert_mode "$thread_dir"
     done
 
-    section "remove"
+    section "remove, rollback, wipe-history, and flock -o"
     expect_ok "remove" nix-agent-profile remove tool-b
     [[ ! -e "$NIX_AGENT_PROFILE_PATH/bin/tool-b" ]] || fail "tool-b is still installed"
     expect_ok "list after remove" nix-agent-profile list
@@ -218,6 +227,26 @@ pkgs.runCommand "nix-agent-profile-cli-check"
     for tool in tool-a tool-c tool-d; do
       assert_tool "$tool"
     done
+
+    expect_ok "rollback restores tool-b" nix-agent-profile rollback
+    assert_tool tool-b
+    expect_ok "wipe-history removes older generations" nix-agent-profile wipe-history
+    assert_tool tool-b
+
+    # flock -o closes the lock fd before execing nix, so a lingering background
+    # child cannot keep the lock held after nix exits.
+    stub_dir="$TMPDIR/stub-bin"
+    mkdir -p "$stub_dir"
+    printf '#!%s\n%s 30 >/dev/null 2>&1 &\necho "$!" >"$TMPDIR/sleeper.pid"\nexit 0\n' \
+      "${pkgs.bash}/bin/bash" "${pkgs.coreutils}/bin/sleep" >"$stub_dir/nix"
+    chmod +x "$stub_dir/nix"
+    expect_ok "stub add with background child" env PATH="$stub_dir:$PATH" nix-agent-profile add "$flake#tool-a"
+    sleeper_pid="$(cat "$TMPDIR/sleeper.pid")"
+    if ! ${pkgs.util-linux}/bin/flock -n "$thread_dir/.lock" true; then
+      kill "$sleeper_pid" 2>/dev/null || true
+      fail "background child kept .lock held after nix exited"
+    fi
+    kill "$sleeper_pid" 2>/dev/null || true
 
     section "install alias and nix lookup"
     use_profile install-alias

@@ -26,11 +26,11 @@ pkgs.writeText "nix-agent-profile-env.sh" ''
     if [[ "$_tid" == "''${_NIX_AGENT_PROFILE_TID:-}" ]]; then
       _hash="''${_NIX_AGENT_PROFILE_HASH:-}"
     fi
-    if [[ ! "$_hash" =~ ^[0-9a-f]{32}$ ]]; then
+    if [[ ''${#_hash} -ne 32 || "$_hash" == *[!0123456789abcdef]* ]]; then
       _hash_line="$(printf '%s' "$_tid" | ${pkgs.coreutils}/bin/sha256sum 2>/dev/null)" || return 0
       _hash="''${_hash_line%% *}"
       _hash="''${_hash:0:32}"
-      if [[ ! "$_hash" =~ ^[0-9a-f]{32}$ ]]; then
+      if [[ ''${#_hash} -ne 32 || "$_hash" == *[!0123456789abcdef]* ]]; then
         return 0
       fi
     fi
@@ -39,6 +39,23 @@ pkgs.writeText "nix-agent-profile-env.sh" ''
     local _thread_dir="''${_uid_dir}/''${_hash}"
     local _profile_path="''${_thread_dir}/profile"
     local _profile_bin="''${_profile_path}/bin"
+
+    # When switching to a different thread, strip the previous thread's profile
+    # before running the guard so it cannot leak into the target thread.
+    local _prev_profile="''${NIX_AGENT_PROFILE_PATH:-}"
+    if [[ -n "$_prev_profile" && "$_prev_profile" != "$_profile_path" && "$_prev_profile" == "''${_uid_dir}/"*/profile ]]; then
+      local _prev_bin="''${_prev_profile}/bin"
+      if [[ -n "''${PATH:-}" ]]; then
+        local _cleaned=":''${PATH}:"
+        while [[ "$_cleaned" == *":''${_prev_bin}:"* ]]; do
+          _cleaned="''${_cleaned//":''${_prev_bin}:"/:}"
+        done
+        _cleaned="''${_cleaned#:}"
+        _cleaned="''${_cleaned%:}"
+        export PATH="$_cleaned"
+      fi
+      unset NIX_AGENT_PROFILE_PATH _NIX_AGENT_PROFILE_TID _NIX_AGENT_PROFILE_HASH
+    fi
 
     # The base directory is world-writable, so another user may have created
     # these paths first.
@@ -70,7 +87,7 @@ pkgs.writeText "nix-agent-profile-env.sh" ''
 
     # The cleanup service uses the directory's mtime as the last-activity time.
     if [[ ! -L "$_thread_dir" && -d "$_thread_dir" && -O "$_thread_dir" ]]; then
-      ${pkgs.coreutils}/bin/touch -c -- "$_thread_dir" 2>/dev/null || true
+      ${pkgs.coreutils}/bin/touch -ch -- "$_thread_dir" 2>/dev/null || true
     fi
     return 0
   }

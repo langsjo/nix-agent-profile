@@ -111,17 +111,17 @@ let
       {
         assertion = serviceDefined;
         message = ''
-          services.nix-agent-profile.services contains "${name}", but systemd.services."${name}" is not defined. Use the unit name without the .service suffix.
+          services.nix-agent-profile.services contains "${name}", but systemd.services."${name}" is not defined. Use the unit name without the .service suffix. If the unit comes only from systemd.packages, set a NixOS service attribute such as description or wantedBy on systemd.services."${name}".
         '';
       }
       {
-        assertion = (env.SHELL or null) != null && env.SHELL != "";
+        assertion = !serviceDefined || ((env.SHELL or null) != null && env.SHELL != "");
         message = ''
           systemd.services."${name}".environment.SHELL must be set for services.nix-agent-profile. Merge config.services.nix-agent-profile.serviceEnvironment into the service's environment or enable injectIntoServices.
         '';
       }
       {
-        assertion = (env.BASH_ENV or null) == "${hookScript}";
+        assertion = !serviceDefined || ((env.BASH_ENV or null) == "${hookScript}");
         message = ''
           systemd.services."${name}".environment.BASH_ENV must be the nix-agent-profile hook. Merge config.services.nix-agent-profile.serviceEnvironment into the service's environment or enable injectIntoServices.
         '';
@@ -149,7 +149,12 @@ in
       type = types.listOf types.str;
       default = [ ];
       example = [ "t3" ];
-      description = "Names of the systemd services that run agents, without the `.service` suffix.";
+      description = ''
+        Names of the systemd services that run agents, without the `.service`
+        suffix. Units supplied only via `systemd.packages` must declare at least
+        one NixOS attribute (such as `description` or `wantedBy`) under
+        `systemd.services.<name>` so existence checks can recognize them.
+      '';
     };
 
     injectIntoServices = mkOption {

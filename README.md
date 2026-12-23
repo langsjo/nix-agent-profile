@@ -18,7 +18,8 @@ $ nix-agent-profile list
 $ nix-agent-profile remove ripgrep
 ```
 
-- Packages are given as explicit flake references, as with `nix profile`. `--profile` is rejected.
+- Requires Nix 2.35+ (`nix profile add`). Packages are given as explicit flake references, as with
+  `nix profile`. `--profile` is rejected.
 - `add` (and its alias `install`) creates the missing profile directories with mode `0700`. Other
   subcommands do not create them.
 - Subcommands that modify the profile hold a lock (`flock`), so parallel calls in one thread are
@@ -90,8 +91,14 @@ Options under `services.nix-agent-profile`:
 
 The hook is a script in the Nix store. Non-interactive bash shells read it through `BASH_ENV`.
 Interactive login shells do not read `BASH_ENV`, so `programs.bash.loginShellInit` sources it for
-them. Interactive shells that are not login shells do not run the hook, but inherit the environment
-of their parent. `SHELL` is set to bash so that agents start a shell that supports this.
+them. Interactive non-login shells run it on NixOS only when no parent shell has already loaded
+`/etc/profile`; otherwise they inherit the parent's environment. `SHELL` is set to bash so that
+agents start a shell that supports this.
+
+Note: bash skips `BASH_ENV` when stdin is a socket and `SHLVL < 2`, reading `/etc/bashrc` instead.
+Under normal systemd services this still activates the hook via `/etc/bashrc` and `/etc/profile`,
+but if a service starts through a login shell that `exec`s the agent (leaving `__ETC_PROFILE_DONE=1`
+with `SHLVL=0`), launch the agent directly from systemd or set `SHLVL=1` in the service environment.
 
 For each shell with a thread ID in its environment, the hook:
 

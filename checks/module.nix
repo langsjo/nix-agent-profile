@@ -131,8 +131,10 @@ let
       && isHook "${manual.systemd.services.my-agent.environment.BASH_ENV}";
 
     "unwired: assertions fail" = !passes unwired;
-    "missing service: assertions fail with injection" = !passes (missingService true);
-    "missing service: assertions fail without injection" = !passes (missingService false);
+    "missing service: assertions fail with injection" =
+      builtins.length (failedAssertions (missingService true)) == 1;
+    "missing service: assertions fail without injection" =
+      builtins.length (failedAssertions (missingService false)) == 1;
 
     "installPackage = false: package is not installed" =
       !hasPackage (evalAgent { installPackage = false; } { });
@@ -176,8 +178,30 @@ let
   loginBaseDir = "/tmp/nix-agent-profile-module-check";
   login = evalAgent { baseDir = loginBaseDir; } { };
   loginEnvironment = login.services.nix-agent-profile.serviceEnvironment;
+
+  # Runs a command with a UNIX socket on stdin to exercise bash's rshd mode.
+  socketStdinRunner = pkgs.writeText "socket-stdin.c" ''
+    #include <stdio.h>
+    #include <sys/socket.h>
+    #include <unistd.h>
+
+    int main(int argc, char **argv) {
+      int sv[2];
+      if (argc < 2 || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        return 1;
+      }
+      if (dup2(sv[0], STDIN_FILENO) < 0) {
+        return 1;
+      }
+      close(sv[0]);
+      close(sv[1]);
+      execv(argv[1], argv + 1);
+      perror("execv");
+      return 127;
+    }
+  '';
 in
-pkgs.runCommand "nix-agent-profile-module-check"
+pkgs.runCommandCC "nix-agent-profile-module-check"
   {
     nativeBuildInputs = [
       pkgs.dash
@@ -236,6 +260,20 @@ pkgs.runCommand "nix-agent-profile-module-check"
         ${loginEnvironment.SHELL} -lic 'printf "%s" "''${UNRELATED_RAN:-}"'
     )"
     [[ -z "$unrelated_out" ]] || fail "loginShellInit sourced an unrelated BASH_ENV file"
+
+    section "socket stdin under systemd service environment"
+    $CC -o "$TMPDIR/socket-stdin" ${socketStdinRunner}
+    # Under bash's rshd heuristic (socket stdin, SHLVL < 2), bash -c reads
+    # ~/.bashrc instead of BASH_ENV; on NixOS /etc/bashrc sources /etc/profile
+    # when __ETC_PROFILE_DONE is unset, which runs the loginShellInit bridge.
+    echo ". $loginProfile" >"$TMPDIR/home/.bashrc"
+    env -i HOME="$TMPDIR/home" USER=builder PATH="$PATH" T3CODE_THREAD_ID=thread-1 \
+      BASH_ENV=${loginEnvironment.BASH_ENV} SHELL=${loginEnvironment.SHELL} \
+      "$TMPDIR/socket-stdin" ${loginEnvironment.SHELL} -c \
+      'printf "%s\n" "$NIX_AGENT_PROFILE_PATH" "$PATH"' >"$TMPDIR/socket-out"
+    { read -r sock_profile; read -r sock_path; } <"$TMPDIR/socket-out"
+    [[ "$sock_profile" == "$profile" ]] || fail "socket stdin: profile is '$sock_profile'"
+    [[ "$sock_path" == "$profile/bin:"* ]] || fail "socket stdin: PATH is '$sock_path'"
 
     section "cleanup"
     base="$TMPDIR/base"

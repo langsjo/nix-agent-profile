@@ -233,10 +233,21 @@ pkgs.runCommandCC "nix-agent-profile-hook-check"
     check_silent "thread ID changed in subshell" BASH_ENV="$hook" PATH="$orig_path" \
       T3CODE_THREAD_ID="$tid" "$bash" -c "T3CODE_THREAD_ID=thread-2 $bash -c '$dump'"
     hash2="$(hash_of thread-2)"
-    assert_eq "changed thread ID: profile" "''${seen[NIX_AGENT_PROFILE_PATH]}" "$uid_dir/$hash2/profile"
+    assert_active "changed thread ID" "$hash2"
     assert_eq "changed thread ID: cached ID" "''${seen[_NIX_AGENT_PROFILE_TID]}" thread-2
     assert_eq "changed thread ID: cached hash" "''${seen[_NIX_AGENT_PROFILE_HASH]}" "$hash2"
-    assert_front_once "changed thread ID" "$hash2"
+
+    # Switching from thread A to a thread B whose directory fails the guard must
+    # not leave thread A's profile active in B.
+    reset_base
+    mkdir -m 700 "$uid_dir"
+    touch "$uid_dir/$hash2"
+    check_silent "thread A to unsafe thread B" BASH_ENV="$hook" PATH="$orig_path" \
+      T3CODE_THREAD_ID="$tid" "$bash" -c "T3CODE_THREAD_ID=thread-2 $bash -c '$dump'"
+    assert_inactive "thread A to unsafe thread B"
+    assert_eq "thread A to unsafe thread B: cached ID" "''${seen[_NIX_AGENT_PROFILE_TID]-<unset>}" "<unset>"
+    assert_eq "thread A to unsafe thread B: cached hash" "''${seen[_NIX_AGENT_PROFILE_HASH]-<unset>}" "<unset>"
+    reset_base
 
     bad_hashes=(
       ../../evil
@@ -245,6 +256,7 @@ pkgs.runCommandCC "nix-agent-profile-hook-check"
       "''${sentinel}00"
       "''${sentinel^^}"
       "''${sentinel:0:29}/.."
+      "á''${sentinel:1}"
       "$sentinel"$'\n'
     )
     for bad in "''${bad_hashes[@]}"; do
@@ -362,7 +374,7 @@ pkgs.runCommandCC "nix-agent-profile-hook-check"
         after_vars=\"\$(compgen -v | ${pkgs.coreutils}/bin/sort)\"
         after_funcs=\"\$(declare -F | ${pkgs.coreutils}/bin/sort)\"
         [[ \"\$before_funcs\" == \"\$after_funcs\" ]] || { echo \"leaked functions: \$after_funcs\" >&2; exit 1; }
-        added_vars=\"\$(${pkgs.coreutils}/bin/comm -13 <(printf '%s\n' \"\$before_vars\") <(printf '%s\n' \"\$after_vars\") | ${pkgs.gnugrep}/bin/grep -vxE 'BASH_REMATCH|PIPESTATUS|before_funcs|before_vars')\"
+        added_vars=\"\$(${pkgs.coreutils}/bin/comm -13 <(printf '%s\n' \"\$before_vars\") <(printf '%s\n' \"\$after_vars\") | ${pkgs.gnugrep}/bin/grep -vxE 'PIPESTATUS|before_funcs|before_vars')\"
         expected_vars=\$'NIX_AGENT_PROFILE_PATH\n_NIX_AGENT_PROFILE_HASH\n_NIX_AGENT_PROFILE_TID'
         [[ \"\$added_vars\" == \"\$expected_vars\" ]] || { echo \"unexpected vars: \$added_vars\" >&2; exit 1; }
       " || fail "hook leaked variables or functions"

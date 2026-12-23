@@ -73,20 +73,10 @@ esac
 subcmd="$1"
 shift
 
-wants_help=0
-seen_end_opts=0
 for arg in "$@"; do
   case "$arg" in
     --profile | --profile=*)
       die "--profile is not allowed; the profile is set by NIX_AGENT_PROFILE_PATH"
-      ;;
-    --)
-      seen_end_opts=1
-      ;;
-    -h | --help)
-      if [[ "$seen_end_opts" == 0 ]]; then
-        wants_help=1
-      fi
       ;;
   esac
 done
@@ -95,8 +85,8 @@ done
 NIX_BIN="$(type -P nix || true)"
 NIX_BIN="${NIX_BIN:-@nix@/bin/nix}"
 
-if [[ "$wants_help" == 1 ]]; then
-  exec "$NIX_BIN" --extra-experimental-features "nix-command flakes" profile "$subcmd" "$@"
+if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+  exec "$NIX_BIN" --extra-experimental-features "nix-command flakes" profile "$subcmd" --help
 fi
 
 profile_path="${NIX_AGENT_PROFILE_PATH:-}"
@@ -109,6 +99,9 @@ done
 
 thread_dir="$(@dirname@ -- "$profile_path")"
 uid_dir="$(@dirname@ -- "$thread_dir")"
+if [[ "$thread_dir" == "/" || "$uid_dir" == "/" ]]; then
+  die "NIX_AGENT_PROFILE_PATH must have distinct UID and thread directories: $profile_path"
+fi
 
 # The base directory is world-writable, so another user may have created these paths.
 check_existing_dir "$uid_dir"
@@ -116,9 +109,21 @@ check_existing_dir "$thread_dir"
 
 case "$subcmd" in
   add | install)
-    create_base_dir "$(@dirname@ -- "$uid_dir")"
+    base_dir="$(@dirname@ -- "$uid_dir")"
+    create_base_dir "$base_dir"
     create_private_dir "$uid_dir"
-    create_private_dir "$thread_dir"
+    if [[ ! -e "$thread_dir" ]]; then
+      # Cleanup may remove an empty UID directory between the two mkdir calls; retry once.
+      if ! err="$(@mkdir@ -m 0700 -- "$thread_dir" 2>&1)" && ! is_own_dir "$thread_dir"; then
+        if [[ ! -d "$uid_dir" ]]; then
+          create_private_dir "$uid_dir"
+          create_private_dir "$thread_dir"
+        else
+          die "cannot create $thread_dir: $err"
+        fi
+      fi
+    fi
+    is_own_dir "$thread_dir" || die "$thread_dir is not a directory owned by the current user"
     ;;
 esac
 
@@ -137,7 +142,7 @@ case "$subcmd" in
       if [[ -e "$lock_file" && ! -O "$lock_file" ]]; then
         die "$lock_file is not owned by the current user"
       fi
-      exec "@flock@" -- "$lock_file" "${nix_cmd[@]}"
+      exec "@flock@" -o -- "$lock_file" "${nix_cmd[@]}"
     fi
     ;;
 esac
