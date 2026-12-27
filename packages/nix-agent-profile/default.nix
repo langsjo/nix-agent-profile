@@ -14,8 +14,14 @@ stdenvNoCC.mkDerivation {
 
   src = replaceVars ./nix-agent-profile.sh {
     inherit bash nix;
+    chmod = lib.getExe' coreutils "chmod";
     dirname = lib.getExe' coreutils "dirname";
+    ln = lib.getExe' coreutils "ln";
     mkdir = lib.getExe' coreutils "mkdir";
+    mktemp = lib.getExe' coreutils "mktemp";
+    mv = lib.getExe' coreutils "mv";
+    readlink = lib.getExe' coreutils "readlink";
+    rm = lib.getExe' coreutils "rm";
     flock = lib.getExe' util-linux "flock";
   };
 

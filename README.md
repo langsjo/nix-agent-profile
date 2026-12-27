@@ -3,9 +3,10 @@
 # nix-agent-profile
 
 Per-thread ephemeral Nix profiles for coding agents. A shell hook gives every agent thread its own
-profile path and puts the profile's `bin` directory first in `PATH`. Packages an agent installs are
-available to later commands in the same thread, do not affect other threads or the user's own
-profile, and are deleted when the thread has been idle for a while.
+profile path and puts the profile's `bin` directory at the front of `PATH`. Packages an agent
+installs are available to later commands in the same thread, do not affect other threads or the
+user's own profile, and are deleted when the thread has been idle for a while. A project's dev shell
+can be loaded into the thread in the same way.
 
 ## CLI
 
@@ -26,6 +27,30 @@ $ nix-agent-profile remove ripgrep
   safe.
 - The command fails if `NIX_AGENT_PROFILE_PATH` is unset, or if the UID or thread directory is a
   symlink, not a directory, or owned by another user.
+
+### Dev shells
+
+`nix-agent-profile develop [installable]` loads a dev shell into the thread. The arguments are those
+of `nix print-dev-env`; without any, it uses the default dev shell of the flake in the current
+directory.
+
+```console
+$ nix-agent-profile develop
+$ nix-agent-profile develop .#ci
+$ nix-agent-profile develop --clear
+```
+
+- A thread has one dev shell at a time. Running `develop` again replaces it, and `--clear` removes
+  it. If the dev shell cannot be built or loaded, the active one stays in place.
+- Its commands are available immediately. Its variables apply to shells started afterwards, so in
+  `nix-agent-profile develop && make`, `make` does not see them.
+- Its commands take precedence over packages installed with `add`.
+- It applies to the whole thread, not only to the project directory.
+- `shellHook` runs once, during `develop`, and the variables it exports are saved. Functions,
+  aliases and shell options are not. `SHELL`, temporary directories and variables that only matter
+  to a Nix build, such as `buildPhase`, are left out.
+- Changes to the dev shell definition, and new commands in project directories that it adds to
+  `PATH`, take effect when `develop` runs again.
 
 ## NixOS module
 
@@ -122,7 +147,11 @@ empty, the hook:
 - Sets `NIX_AGENT_PROFILE_PATH` to `<baseDir>/<uid>/<hash>/profile`, where `<hash>` is the first 32
   hexadecimal characters of the thread ID's SHA-256 hash. The ID and hash are cached in the
   environment, so nested shells with the same ID do not compute the hash again.
-- Moves the profile's `bin` directory to the front of `PATH`, without duplicates.
+- Moves the `bin` directories of the dev shell and the profile, in that order, to the front of
+  `PATH`, without duplicates. They are added even if they do not exist, because some agents restore
+  a `PATH` saved when their session started.
+- Loads the variables of the thread's dev shell. Nested shells keep the values they inherit until
+  the thread or its dev shell changes.
 - Updates the thread directory's modification time if the directory exists. The hook never creates
   directories.
 

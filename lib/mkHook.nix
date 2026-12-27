@@ -16,6 +16,30 @@ let
       "${threadIdCommand}";
 in
 pkgs.writeText "nix-agent-profile-env.sh" ''
+  _nix_agent_profile_strip_path() {
+    local _rest=":''${PATH:-}:"
+    # Adjacent duplicates share a colon, so one substitution pass can miss some.
+    while [[ "$_rest" == *":$1:"* ]]; do
+      _rest="''${_rest//":$1:"/:}"
+    done
+    _rest="''${_rest#:}"
+    export PATH="''${_rest%:}"
+  }
+  # Called by the env file of a dev shell. Records how to undo each assignment,
+  # so that shells nested in this one can unload the dev shell.
+  # shellcheck disable=SC2329
+  _nix_agent_profile_set() {
+    local _undo="unset $1"
+    if [[ -n "''${!1+x}" ]]; then
+      printf -v _undo 'export %s=%q' "$1" "''${!1}"
+    fi
+    _NIX_AGENT_PROFILE_DEVSHELL_RESTORE+="$_undo;"
+    declare -gx "$1=$2"
+  }
+  _nix_agent_profile_unload() {
+    eval "''${_NIX_AGENT_PROFILE_DEVSHELL_RESTORE:-}"
+    unset _NIX_AGENT_PROFILE_DEVSHELL _NIX_AGENT_PROFILE_DEVSHELL_RESTORE
+  }
   _nix_agent_profile_run() {
     local _tid="" _hash="" _hash_line _dir
     local _base_dir=${lib.escapeShellArg baseDir}
@@ -49,21 +73,17 @@ pkgs.writeText "nix-agent-profile-env.sh" ''
     local _thread_dir="''${_uid_dir}/''${_hash}"
     local _profile_path="''${_thread_dir}/profile"
     local _profile_bin="''${_profile_path}/bin"
+    local _devshell_bin="''${_thread_dir}/devshell/bin"
 
     # When switching to a different thread, strip the previous thread's profile
     # before running the guard so it cannot leak into the target thread.
     local _prev_profile="''${NIX_AGENT_PROFILE_PATH:-}"
     if [[ -n "$_prev_profile" && "$_prev_profile" != "$_profile_path" && "$_prev_profile" == "''${_uid_dir}/"*/profile ]]; then
-      local _prev_bin="''${_prev_profile}/bin"
       if [[ -n "''${PATH:-}" ]]; then
-        local _cleaned=":''${PATH}:"
-        while [[ "$_cleaned" == *":''${_prev_bin}:"* ]]; do
-          _cleaned="''${_cleaned//":''${_prev_bin}:"/:}"
-        done
-        _cleaned="''${_cleaned#:}"
-        _cleaned="''${_cleaned%:}"
-        export PATH="$_cleaned"
+        _nix_agent_profile_strip_path "''${_prev_profile}/bin"
+        _nix_agent_profile_strip_path "''${_prev_profile%/profile}/devshell/bin"
       fi
+      _nix_agent_profile_unload
       unset NIX_AGENT_PROFILE_PATH _NIX_AGENT_PROFILE_TID _NIX_AGENT_PROFILE_HASH
     fi
 
@@ -79,20 +99,35 @@ pkgs.writeText "nix-agent-profile-env.sh" ''
     export _NIX_AGENT_PROFILE_TID="$_tid"
     export _NIX_AGENT_PROFILE_HASH="$_hash"
 
-    if [[ -z "''${PATH:-}" ]]; then
-      export PATH="$_profile_bin"
-    elif [[ "$PATH" != "$_profile_bin" ]] && {
-      [[ "$PATH" != "$_profile_bin:"* ]] || [[ ":''${PATH#*:}:" == *":''${_profile_bin}:"* ]]
-    }; then
-      # Login shells prepend system paths, which can push the entry back.
-      local _rest=":''${PATH}:"
-      # Adjacent duplicates share a colon, so one substitution pass can miss some.
-      while [[ "$_rest" == *":''${_profile_bin}:"* ]]; do
-        _rest="''${_rest//":''${_profile_bin}:"/:}"
-      done
-      _rest="''${_rest#:}"
-      _rest="''${_rest%:}"
-      export PATH="''${_profile_bin}''${_rest:+:''${_rest}}"
+    # Agents may restore a PATH saved by an earlier shell after this hook has
+    # run. Both entries have a fixed location and are present even while the
+    # directories are missing, so that such a PATH stays valid.
+    local _bins="''${_devshell_bin}:''${_profile_bin}"
+    local _rest=":''${PATH:-}:"
+    if [[ "$_rest" == ":''${_bins}:"* ]]; then
+      _rest=":''${_rest#":''${_bins}:"}"
+    else
+      _rest=""
+    fi
+    if [[ -z "$_rest" || "$_rest" == *":''${_devshell_bin}:"* || "$_rest" == *":''${_profile_bin}:"* ]]; then
+      _nix_agent_profile_strip_path "$_devshell_bin"
+      _nix_agent_profile_strip_path "$_profile_bin"
+      export PATH="''${_bins}''${PATH:+:''${PATH}}"
+    fi
+
+    # The first line of the env file identifies the dev shell. Shells nested in
+    # one that has loaded it keep their inherited variables, including overrides.
+    local _env_file="''${_thread_dir}/devshell/env" _devshell=""
+    if [[ -r "$_env_file" ]]; then
+      IFS= read -r _devshell <"$_env_file" || true
+    fi
+    if [[ "$_devshell" != "''${_NIX_AGENT_PROFILE_DEVSHELL:-}" ]]; then
+      _nix_agent_profile_unload
+      if [[ -n "$_devshell" ]]; then
+        # shellcheck disable=SC1090
+        . "$_env_file"
+        export _NIX_AGENT_PROFILE_DEVSHELL="$_devshell" _NIX_AGENT_PROFILE_DEVSHELL_RESTORE
+      fi
     fi
 
     # The cleanup service uses the directory's mtime as the last-activity time.
@@ -114,5 +149,6 @@ pkgs.writeText "nix-agent-profile-env.sh" ''
     return 0
   }
   _nix_agent_profile_init 2>/dev/null || true
-  unset -f _nix_agent_profile_init _nix_agent_profile_run
+  unset -f _nix_agent_profile_init _nix_agent_profile_run _nix_agent_profile_strip_path \
+    _nix_agent_profile_set _nix_agent_profile_unload
 ''

@@ -282,7 +282,7 @@ pkgs.runCommandCC "nix-agent-profile-module-check"
       custom_profile="${loginBaseDir}/$(id -u)/$id_hash/profile"
       env -i PATH=/orig/bin CUSTOM_ID=thread-1 SHELL="$2" BASH_ENV="$3" \
         "$2" -c 'printf "%s\n" "$NIX_AGENT_PROFILE_PATH" "$PATH"' >"$TMPDIR/custom"
-      printf '%s\n' "$custom_profile" "$custom_profile/bin:/orig/bin" \
+      printf '%s\n' "$custom_profile" "''${custom_profile%/profile}/devshell/bin:$custom_profile/bin:/orig/bin" \
         | diff - "$TMPDIR/custom" || fail "wrong environment for thread ID '$1'"
     }
     check_custom script:thread-1 ${scriptEnvironment.SHELL} ${scriptEnvironment.BASH_ENV}
@@ -303,7 +303,7 @@ pkgs.runCommandCC "nix-agent-profile-module-check"
         >"$TMPDIR/login"
       { read -r login_profile; read -r login_path; } <"$TMPDIR/login"
       [[ "$login_profile" == "$profile" ]] || fail "bash $mode: profile is '$login_profile'"
-      [[ "$login_path" == "$profile/bin:"* ]] || fail "bash $mode: PATH is '$login_path'"
+      [[ "$login_path" == "''${profile%/profile}/devshell/bin:$profile/bin:"* ]] || fail "bash $mode: PATH is '$login_path'"
       [[ "$login_path" == *:/run/current-system/sw/bin* ]] \
         || fail "bash $mode: /etc/profile did not set PATH: '$login_path'"
       [[ "$(tr ':' '\n' <<<"$login_path" | grep -cxF "$profile/bin")" == 1 ]] \
@@ -336,7 +336,7 @@ pkgs.runCommandCC "nix-agent-profile-module-check"
       'printf "%s\n" "$NIX_AGENT_PROFILE_PATH" "$PATH"' >"$TMPDIR/socket-out"
     { read -r sock_profile; read -r sock_path; } <"$TMPDIR/socket-out"
     [[ "$sock_profile" == "$profile" ]] || fail "socket stdin: profile is '$sock_profile'"
-    [[ "$sock_path" == "$profile/bin:"* ]] || fail "socket stdin: PATH is '$sock_path'"
+    [[ "$sock_path" == "''${profile%/profile}/devshell/bin:$profile/bin:"* ]] || fail "socket stdin: PATH is '$sock_path'"
 
     section "cleanup"
     base="$TMPDIR/base"

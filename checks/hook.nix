@@ -160,12 +160,12 @@ pkgs.runCommandCC "nix-agent-profile-hook-check"
         "$bash" -e -u -o pipefail -c "$dump"
     }
 
-    # assert_active LABEL HASH [REST]: the profile is exported, and PATH is its
-    # bin directory followed by REST.
+    # assert_active LABEL HASH [REST]: the profile is exported, and PATH is the
+    # bin directories of the dev shell and the profile followed by REST.
     assert_active() {
       local label="$1" profile="$uid_dir/$2/profile" rest="''${3-$orig_path}"
       assert_eq "$label: NIX_AGENT_PROFILE_PATH" "''${seen[NIX_AGENT_PROFILE_PATH]-<unset>}" "$profile"
-      assert_eq "$label: PATH" "''${seen[PATH]-<unset>}" "$profile/bin''${rest:+:$rest}"
+      assert_eq "$label: PATH" "''${seen[PATH]-<unset>}" "$uid_dir/$2/devshell/bin:$profile/bin''${rest:+:$rest}"
     }
 
     assert_inactive() {
@@ -174,14 +174,16 @@ pkgs.runCommandCC "nix-agent-profile-hook-check"
       assert_eq "$label: PATH" "''${seen[PATH]-<unset>}" "''${2-$orig_path}"
     }
 
-    # assert_front_once LABEL HASH: the profile's bin directory is the first PATH
-    # entry and occurs exactly once.
+    # assert_front_once LABEL HASH: the thread's bin directories are the first PATH
+    # entries and each occurs exactly once.
     assert_front_once() {
-      local label="$1" bin="$uid_dir/$2/profile/bin" count
-      [[ "''${seen[PATH]}" == "$bin" || "''${seen[PATH]}" == "$bin:"* ]] \
-        || fail "$label: profile is not first in PATH: ''${seen[PATH]}"
-      count="$(tr ':' '\n' <<<"''${seen[PATH]}" | grep -cxF -- "$bin")"
-      assert_eq "$label: occurrences in PATH" "$count" 1
+      local label="$1" thread="$uid_dir/$2" bin count
+      [[ "''${seen[PATH]}:" == "$thread/devshell/bin:$thread/profile/bin:"* ]] \
+        || fail "$label: thread directories are not first in PATH: ''${seen[PATH]}"
+      for bin in "$thread/devshell/bin" "$thread/profile/bin"; do
+        count="$(tr ':' '\n' <<<"''${seen[PATH]}" | grep -cxF -- "$bin")"
+        assert_eq "$label: occurrences of $bin in PATH" "$count" 1
+      done
     }
 
     tid=thread-1
@@ -498,6 +500,11 @@ pkgs.runCommandCC "nix-agent-profile-hook-check"
     assert_active "adjacent buried duplicates" "$hash"
     strict "leading colon with only profile" PATH=":$bin" T3CODE_THREAD_ID="$tid"
     assert_active "leading colon with only profile" "$hash" ""
+    devshell_bin="$uid_dir/$hash/devshell/bin"
+    strict "reversed order" PATH="$bin:$devshell_bin:$orig_path" T3CODE_THREAD_ID="$tid"
+    assert_active "reversed order" "$hash"
+    strict "buried dev shell" PATH="$devshell_bin:$bin:/orig/a:$devshell_bin:/orig/b" T3CODE_THREAD_ID="$tid"
+    assert_active "buried dev shell" "$hash"
 
     upper_bin="''${bin^^}"
     check_silent "nocasematch guards and restoration" \
