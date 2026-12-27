@@ -41,7 +41,9 @@ $ nix-agent-profile develop --clear
 ```
 
 - A thread has one dev shell at a time. Running `develop` again replaces it, and `--clear` removes
-  it. If the dev shell cannot be built or loaded, the active one stays in place.
+  it. If it belongs to another Git working tree or flake, `develop` fails unless `--replace` is
+  given, because other agents that share the thread ID may be using it.
+- If the dev shell cannot be built or loaded, the active one stays in place.
 - Its commands are available immediately. Its variables apply to shells started afterwards, so in
   `nix-agent-profile develop && make`, `make` does not see them.
 - Its commands take precedence over packages installed with `add`.

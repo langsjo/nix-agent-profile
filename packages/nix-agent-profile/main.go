@@ -24,7 +24,7 @@ var (
 const profileVar = "NIX_AGENT_PROFILE_PATH"
 
 const usage = `Usage: nix-agent-profile <subcommand> [args...]
-       nix-agent-profile develop [installable] | develop --clear
+       nix-agent-profile develop [--replace] [installable] | develop --clear
 
 Runs 'nix profile <subcommand>' on the profile at $NIX_AGENT_PROFILE_PATH.
 Subcommands and arguments are those of 'nix profile', except --profile.
@@ -32,7 +32,8 @@ Subcommands and arguments are those of 'nix profile', except --profile.
 'develop' loads a flake's dev shell, by default that of the current directory, into
 the thread. Its commands are available immediately and its variables in shells
 started afterwards. Run it again when the dev shell definition changes.
-'develop --clear' removes it.
+A dev shell of another project is only replaced with --replace. 'develop --clear'
+removes it.
 
 Examples:
   nix-agent-profile add nixpkgs#ripgrep

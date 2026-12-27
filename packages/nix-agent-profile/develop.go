@@ -95,6 +95,9 @@ func (t thread) develop(args []string) error {
 	if len(args) == 1 && args[0] == "--clear" {
 		return t.clearDevshell()
 	}
+	nixArguments := slices.DeleteFunc(slices.Clone(args), func(arg string) bool { return arg == "--replace" })
+	replace := len(nixArguments) < len(args)
+	args = nixArguments
 	for _, arg := range args {
 		switch {
 		case arg == "--clear":
@@ -115,6 +118,16 @@ func (t thread) develop(args []string) error {
 	}
 	defer unlock()
 
+	project, err := projectDir(args)
+	if err != nil {
+		return err
+	}
+	if !replace {
+		if err := t.checkProject(project); err != nil {
+			return err
+		}
+	}
+
 	r := newRunner()
 	base, err := originalEnv(r)
 	if err != nil {
@@ -125,6 +138,9 @@ func (t thread) develop(args []string) error {
 		return err
 	}
 	count, err := buildDevshell(r, base, dir, args)
+	if err == nil {
+		err = os.WriteFile(filepath.Join(dir, "project"), []byte(project), 0o600)
+	}
 	if err == nil {
 		err = t.activateDevshell(dir)
 	}

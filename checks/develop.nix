@@ -230,6 +230,34 @@ pkgs.runCommand "nix-agent-profile-develop-check"
     assert_eq "commands available in the same shell" \
       "$(use_thread same; in_shell 'nix-agent-profile develop 2>/dev/null; tool')" tool-from-devshell
 
+    section "dev shells of other projects"
+    other="$TMPDIR/other project"
+    mkdir -p "$other/sub" sub
+    cp flake.nix "$other"
+    echo '{ MY_VAR = "other"; }' >"$other/variant.nix"
+    active="$(readlink "$thread_dir/devshell")"
+    for command in "cd '$other'; nix-agent-profile develop" \
+      "cd '$other/sub'; nix-agent-profile develop ..#other" \
+      "nix-agent-profile develop 'path:$other'"; do
+      expect_error "$command" "$command"
+      grep -qF "belongs to $project" "$err_file" || fail "$command: $(cat "$err_file")"
+      grep -q -- '--replace' "$err_file" || fail "$command: no hint: $(cat "$err_file")"
+      assert_eq "$command: active dev shell" "$(readlink "$thread_dir/devshell")" "$active"
+      assert_no_leftovers "$command"
+    done
+    expect_ok "subdirectory of the same project" 'cd sub; nix-agent-profile develop ..'
+    expect_ok "replace" "cd '$other'; nix-agent-profile develop --replace"
+    assert_eq "replaced" "$(in_shell 'echo "$MY_VAR"')" other
+    expect_ok "clear before switching" 'nix-agent-profile develop --clear'
+    expect_ok "develop after clear" 'nix-agent-profile develop'
+    assert_eq "after clear" "$(in_shell 'echo "$MY_VAR"')" changed
+    # Like a Git worktree, whose .git is a file.
+    mkdir "$project/worktree"
+    cp flake.nix variant.nix "$project/worktree"
+    echo "gitdir: elsewhere" >"$project/worktree/.git"
+    expect_error "worktree inside the project" 'cd worktree; nix-agent-profile develop path:.'
+    rm -r "$project/worktree"
+
     section "failures keep the active dev shell"
     active="$(readlink "$thread_dir/devshell")"
     for shell in broken exits execs missing; do
@@ -237,7 +265,7 @@ pkgs.runCommand "nix-agent-profile-develop-check"
       assert_eq "$shell: active dev shell" "$(readlink "$thread_dir/devshell")" "$active"
       assert_no_leftovers "$shell"
     done
-    for args in "--profile $TMPDIR/p" "--json" "-c true" "--clear .#other"; do
+    for args in "--profile $TMPDIR/p" "--json" "-c true" "--clear .#other" "--clear --replace"; do
       expect_error "develop $args" "nix-agent-profile develop $args"
       assert_eq "develop $args: active dev shell" "$(readlink "$thread_dir/devshell")" "$active"
     done
