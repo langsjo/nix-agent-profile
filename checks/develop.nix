@@ -66,6 +66,9 @@ let
               AFTER = "1";
               shellHook = "set -eu; set -- a b; export FROM_HOOK=1; set +e; false";
             };
+            slow = mkShell {
+              shellHook = "echo $$ >slow.pid; exec ${pkgs.coreutils}/bin/sleep 60";
+            };
             background = mkShell {
               shellHook = "${pkgs.coreutils}/bin/sleep 60 >/dev/null 2>&1 & echo $! >sleeper.pid";
             };
@@ -137,6 +140,9 @@ pkgs.runCommand "nix-agent-profile-develop-check"
       local dirs=("$thread_dir"/devshell.*)
       assert_eq "$1: dev shell directories" "''${dirs[*]}" "$(readlink -f "$thread_dir/devshell")"
     }
+
+    mkdir "$TMPDIR/bad-lib"
+    echo "not a library" >"$TMPDIR/bad-lib/libc.so.6"
 
     use_thread main
     cat >variant.nix <<'EOF'
@@ -235,6 +241,29 @@ pkgs.runCommand "nix-agent-profile-develop-check"
       expect_error "develop $args" "nix-agent-profile develop $args"
       assert_eq "develop $args: active dev shell" "$(readlink "$thread_dir/devshell")" "$active"
     done
+
+    section "termination during shellHook"
+    in_shell 'echo $$ >develop.pid; exec nix-agent-profile develop .#slow' >/dev/null 2>"$err_file" &
+    job="$!"
+    for _ in {1..300}; do
+      [[ ! -s slow.pid ]] || break
+      sleep 0.1
+    done
+    [[ -s slow.pid ]] || fail "shellHook did not start: $(cat "$err_file")"
+    kill -TERM "$(cat develop.pid)"
+    rc=0
+    wait "$job" || rc=$?
+    assert_eq "terminated: exit status" "$rc" 143
+    assert_eq "terminated: active dev shell" "$(readlink "$thread_dir/devshell")" "$active"
+    assert_no_leftovers "terminated"
+    if kill -0 "$(cat slow.pid)" 2>/dev/null; then
+      fail "shellHook outlived develop"
+    fi
+    ${pkgs.util-linux}/bin/flock -n "$thread_dir/.lock" true || fail "terminated: the lock is still held"
+
+    section "library paths of a dev shell"
+    in_shell "LD_LIBRARY_PATH='$TMPDIR/bad-lib' nix-agent-profile --help" >/dev/null \
+      || fail "library path broke the command"
 
     section "shellHook that changes shell options and ends in a failure"
     expect_ok "failing-test" 'nix-agent-profile develop .#failing-test'

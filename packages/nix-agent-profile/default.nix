@@ -1,49 +1,44 @@
 {
   lib,
-  stdenvNoCC,
-  replaceVars,
+  buildGoModule,
   bash,
-  coreutils,
   nix,
-  shellcheck-minimal,
-  util-linux,
 }:
 
-stdenvNoCC.mkDerivation {
+buildGoModule {
   name = "nix-agent-profile";
 
-  src = replaceVars ./nix-agent-profile.sh {
-    inherit bash nix;
-    chmod = lib.getExe' coreutils "chmod";
-    dirname = lib.getExe' coreutils "dirname";
-    ln = lib.getExe' coreutils "ln";
-    mkdir = lib.getExe' coreutils "mkdir";
-    mktemp = lib.getExe' coreutils "mktemp";
-    mv = lib.getExe' coreutils "mv";
-    readlink = lib.getExe' coreutils "readlink";
-    rm = lib.getExe' coreutils "rm";
-    flock = lib.getExe' util-linux "flock";
+  src = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [
+      ./go.mod
+      (lib.fileset.fileFilter (file: file.hasExt "go") ./.)
+    ];
   };
 
-  dontUnpack = true;
-  strictDeps = true;
+  vendorHash = null;
 
-  doCheck = true;
-  nativeCheckInputs = [ shellcheck-minimal ];
-  checkPhase = ''
-    runHook preCheck
-    shellcheck "$src"
-    runHook postCheck
-  '';
+  # A static binary is not affected by library paths that a dev shell sets.
+  env.CGO_ENABLED = 0;
 
-  installPhase = ''
-    runHook preInstall
-    install -Dm755 "$src" "$out/bin/nix-agent-profile"
-    runHook postInstall
+  ldflags = [
+    "-s"
+    "-w"
+    "-X main.fallbackNix=${lib.getExe nix}"
+    "-X main.bash=${bash}/bin/bash"
+  ];
+
+  preCheck = ''
+    unformatted="$(gofmt -l .)"
+    if [ -n "$unformatted" ]; then
+      echo "not formatted with gofmt: $unformatted" >&2
+      exit 1
+    fi
+    go vet ./...
   '';
 
   meta = {
-    description = "Wrapper around nix profile for per-thread agent profiles";
+    description = "Per-thread Nix profiles and dev shells for agents";
     mainProgram = "nix-agent-profile";
     platforms = lib.platforms.linux;
   };
