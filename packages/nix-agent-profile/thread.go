@@ -20,7 +20,7 @@ type thread struct {
 func currentThread() (thread, error) {
 	profile := os.Getenv(profileVar)
 	if profile == "" {
-		return thread{}, errors.New(profileVar + " is not set")
+		return thread{}, errNoProfile()
 	}
 	if !filepath.IsAbs(profile) {
 		return thread{}, fmt.Errorf("%s must be an absolute path: %s", profileVar, profile)
@@ -43,6 +43,17 @@ func currentThread() (thread, error) {
 		}
 	}
 	return t, nil
+}
+
+// errNoProfile explains why the shell hook has not selected a profile. The hook
+// itself has to stay silent.
+func errNoProfile() error {
+	if os.Getenv("BASH_ENV") == "" {
+		return errors.New(profileVar + " is not set, because the shell hook is not active: BASH_ENV is not set.\n" +
+			"Shells have a thread profile only in services listed in services.nix-agent-profile.services.")
+	}
+	return errors.New(profileVar + " is not set, so this shell has no thread profile.\n" +
+		"The thread ID command (services.nix-agent-profile.threadIdCommand) may have failed or printed nothing.")
 }
 
 func isOwn(info fs.FileInfo) bool {

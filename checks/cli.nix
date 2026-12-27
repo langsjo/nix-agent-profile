@@ -137,6 +137,10 @@ pkgs.runCommand "nix-agent-profile-cli-check"
       expect_error "$args with an empty path" env NIX_AGENT_PROFILE_PATH= nix-agent-profile $args
       grep -q NIX_AGENT_PROFILE_PATH "$err_file" || fail "$args: error does not name the variable"
     done
+    expect_error "no hook" env -u BASH_ENV nix-agent-profile list
+    grep -q 'BASH_ENV is not set' "$err_file" || fail "no hook: wrong cause: $(cat "$err_file")"
+    expect_error "no thread ID" env BASH_ENV=/dev/null nix-agent-profile list
+    grep -q threadIdCommand "$err_file" || fail "no thread ID: wrong cause: $(cat "$err_file")"
     for bad_path in "relative/profile" "/" "///" "/profile" "/a/profile" "/a/profile///"; do
       expect_error "invalid path '$bad_path'" env NIX_AGENT_PROFILE_PATH="$bad_path" nix-agent-profile list
       grep -q NIX_AGENT_PROFILE_PATH "$err_file" || fail "invalid path '$bad_path': missing var name"
