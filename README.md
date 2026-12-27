@@ -131,7 +131,8 @@ Options under `services.nix-agent-profile`:
 
 ## Thread environment
 
-The hook is a script in the Nix store. Non-interactive bash shells read it through `BASH_ENV`.
+The hook is installed as `/etc/nix-agent-profile/env.sh`, so a changed hook applies to running
+services without restarting them. Non-interactive bash shells read it through `BASH_ENV`.
 Interactive login shells do not read `BASH_ENV`, so `programs.bash.loginShellInit` sources it for
 them. Interactive non-login shells run it on NixOS only when no parent shell has already loaded
 `/etc/profile`; otherwise they inherit the parent's environment. `SHELL` is set to bash so that

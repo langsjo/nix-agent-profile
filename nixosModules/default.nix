@@ -14,6 +14,11 @@ let
     inherit (cfg) baseDir threadIdCommand;
   };
 
+  # A process keeps its environment until it restarts. A fixed path that leads to
+  # the current hook lets running services pick up a different hook.
+  hookEtcName = "nix-agent-profile/env.sh";
+  hookPath = "/etc/${hookEtcName}";
+
   # The path is interpolated into PATH, a tmpfiles rule and a shell script, so
   # characters special to any of them are rejected.
   baseDirType =
@@ -136,7 +141,7 @@ let
         '';
       }
       {
-        assertion = !serviceDefined || ((env.BASH_ENV or null) == "${hookScript}");
+        assertion = !serviceDefined || ((env.BASH_ENV or null) == hookPath);
         message = ''
           systemd.services."${name}".environment.BASH_ENV must be the nix-agent-profile hook. Merge config.services.nix-agent-profile.serviceEnvironment into the service's environment or enable injectIntoServices.
         '';
@@ -188,12 +193,12 @@ in
       readOnly = true;
       default = {
         SHELL = "${pkgs.bashInteractive}/bin/bash";
-        BASH_ENV = "${hookScript}";
+        BASH_ENV = hookPath;
       };
       defaultText = lib.literalExpression ''
         {
           SHELL = "''${pkgs.bashInteractive}/bin/bash";
-          BASH_ENV = "''${hookScript}";
+          BASH_ENV = "/etc/nix-agent-profile/env.sh";
         }
       '';
       description = "Environment variables that activate the thread profile hook in a service.";
@@ -252,12 +257,13 @@ in
     assertions = lib.concatMap serviceAssertions cfg.services;
 
     environment.systemPackages = lib.mkIf cfg.installPackage [ cfg.package ];
+    environment.etc.${hookEtcName}.source = hookScript;
 
     # /etc/profile runs in any POSIX login shell and resets PATH after BASH_ENV
     # may already have been applied; interactive bash login shells do not read
     # BASH_ENV at all.
     programs.bash.loginShellInit = lib.mkAfter ''
-      if [ -n "''${BASH_VERSION:-}" ] && [ "''${BASH_ENV:-}" = "${hookScript}" ] && [ -r "''${BASH_ENV}" ]; then
+      if [ -n "''${BASH_VERSION:-}" ] && [ "''${BASH_ENV:-}" = "${hookPath}" ] && [ -r "''${BASH_ENV}" ]; then
         . "''${BASH_ENV}"
       fi
     '';

@@ -42,6 +42,8 @@ let
   passes = config: failedAssertions config == [ ];
   hasPackage =
     config: lib.any (p: lib.getName p == "nix-agent-profile") config.environment.systemPackages;
+  hookPath = "/etc/nix-agent-profile/env.sh";
+  hookOf = config: "${config.environment.etc."nix-agent-profile/env.sh".source}";
   isHook =
     path: lib.hasPrefix "${builtins.storeDir}/" path && lib.hasSuffix "-nix-agent-profile-env.sh" path;
   acceptsMaxIdleAge =
@@ -109,7 +111,12 @@ let
     "default: assertions pass" = passes default;
     "default: SHELL is bashInteractive" =
       defaultEnvironment.SHELL or null == "${pkgs.bashInteractive}/bin/bash";
-    "default: BASH_ENV is the store hook" = isHook "${defaultEnvironment.BASH_ENV or ""}";
+    "default: BASH_ENV is the hook in /etc" = defaultEnvironment.BASH_ENV or null == hookPath;
+    "default: the hook in /etc is a store file" = isHook (hookOf default);
+    "default: unit does not depend on the hook" =
+      (evalAgent { baseDir = "/run/other"; } { }).systemd.services.my-agent.environment
+      == defaultEnvironment;
+    "disabled: no hook in /etc" = !(disabled.environment.etc ? "nix-agent-profile/env.sh");
     "default: package is installed" = hasPackage default;
     "default: tmpfiles rule" =
       lib.elem "d /run/nix-agent-profile 1777 root root -" default.systemd.tmpfiles.rules;
@@ -128,7 +135,8 @@ let
     "manual: assertions pass" = passes manual;
     "manual: environment is wired" =
       manual.systemd.services.my-agent.environment.SHELL == defaultEnvironment.SHELL
-      && isHook "${manual.systemd.services.my-agent.environment.BASH_ENV}";
+      && manual.systemd.services.my-agent.environment.BASH_ENV == hookPath
+      && isHook (hookOf manual);
 
     "unwired: assertions fail" = !passes unwired;
     "missing service: assertions fail with injection" =
@@ -146,8 +154,9 @@ let
     "threadIdCommand writeShellApplication is accepted" = acceptsThreadIdCommand applicationCommand;
     "threadIdCommand Nix path is accepted" = acceptsThreadIdCommand ./module.nix;
     "threadIdCommand store path string is accepted" = acceptsThreadIdCommand "${scriptCommand}";
-    "threadIdCommand contextless store path string evaluates in pure mode" =
-      isHook "${(customEnvironment (builtins.unsafeDiscardStringContext "${scriptCommand}")).BASH_ENV}";
+    "threadIdCommand contextless store path string evaluates in pure mode" = isHook (
+      customHook (builtins.unsafeDiscardStringContext "${scriptCommand}")
+    );
     "threadIdCommand absolute path string is accepted" =
       acceptsThreadIdCommand "/run/current-system/sw/bin/pwd";
   }
@@ -207,14 +216,14 @@ let
       printf 'application:%s\n' "$CUSTOM_ID"
     '';
   };
-  customEnvironment =
+  customHook =
     threadIdCommand:
-    (evalAgent {
-      baseDir = loginBaseDir;
-      inherit threadIdCommand;
-    } { }).systemd.services.my-agent.environment;
-  scriptEnvironment = customEnvironment scriptCommand;
-  applicationEnvironment = customEnvironment applicationCommand;
+    hookOf (
+      evalAgent {
+        baseDir = loginBaseDir;
+        inherit threadIdCommand;
+      } { }
+    );
 
   # Runs a command with a UNIX socket on stdin to exercise bash's rshd mode.
   socketStdinRunner = pkgs.writeText "socket-stdin.c" ''
@@ -275,22 +284,28 @@ pkgs.runCommandCC "nix-agent-profile-module-check"
       || fail "the default command prints an ID without T3CODE_THREAD_ID"
 
     section "custom thread ID commands"
-    # check_custom EXPECTED_ID SHELL BASH_ENV
+    # check_custom EXPECTED_ID HOOK
     check_custom() {
       local id_hash custom_profile
       id_hash="$(printf '%s' "$1" | sha256sum | cut -c1-32)"
       custom_profile="${loginBaseDir}/$(id -u)/$id_hash/profile"
-      env -i PATH=/orig/bin CUSTOM_ID=thread-1 SHELL="$2" BASH_ENV="$3" \
-        "$2" -c 'printf "%s\n" "$NIX_AGENT_PROFILE_PATH" "$PATH"' >"$TMPDIR/custom"
+      env -i PATH=/orig/bin CUSTOM_ID=thread-1 SHELL=${loginEnvironment.SHELL} BASH_ENV="$2" \
+        ${loginEnvironment.SHELL} -c 'printf "%s\n" "$NIX_AGENT_PROFILE_PATH" "$PATH"' >"$TMPDIR/custom"
       printf '%s\n' "$custom_profile" "''${custom_profile%/profile}/devshell/bin:$custom_profile/bin:/orig/bin" \
         | diff - "$TMPDIR/custom" || fail "wrong environment for thread ID '$1'"
     }
-    check_custom script:thread-1 ${scriptEnvironment.SHELL} ${scriptEnvironment.BASH_ENV}
-    check_custom application:thread-1 ${applicationEnvironment.SHELL} ${applicationEnvironment.BASH_ENV}
+    check_custom script:thread-1 ${customHook scriptCommand}
+    check_custom application:thread-1 ${customHook applicationCommand}
 
     section "login shell with the generated /etc/profile"
     mkdir -p "$TMPDIR/home"
     # The sandbox's /etc is read-only; ~/.bash_profile runs at the same point.
+    # The hook's path in /etc is replaced with one that the test can create.
+    hook="$TMPDIR/env.sh"
+    ln -s ${hookOf login} "$hook"
+    grep -qF ${hookPath} "$loginProfile" || fail "/etc/profile does not use ${hookPath}"
+    sed "s|${hookPath}|$hook|g" "$loginProfile" >"$TMPDIR/profile"
+    loginProfile="$TMPDIR/profile"
     echo ". $loginProfile" >"$TMPDIR/home/.bash_profile"
     hash="$(printf '%s' thread-1 | sha256sum | cut -c1-32)"
     profile="${loginBaseDir}/$(id -u)/$hash/profile"
@@ -298,7 +313,7 @@ pkgs.runCommandCC "nix-agent-profile-module-check"
     # loginShellInit sources the hook.
     for mode in -lc -lic; do
       env -i HOME="$TMPDIR/home" USER=builder PATH="$PATH" T3CODE_THREAD_ID=thread-1 \
-        BASH_ENV=${loginEnvironment.BASH_ENV} SHELL=${loginEnvironment.SHELL} \
+        BASH_ENV="$hook" SHELL=${loginEnvironment.SHELL} \
         ${loginEnvironment.SHELL} "$mode" 'printf "%s\n" "$NIX_AGENT_PROFILE_PATH" "$PATH"' \
         >"$TMPDIR/login"
       { read -r login_profile; read -r login_path; } <"$TMPDIR/login"
@@ -312,7 +327,7 @@ pkgs.runCommandCC "nix-agent-profile-module-check"
 
     section "POSIX non-bash login shell and unrelated BASH_ENV"
     env -i HOME="$TMPDIR/home" USER=builder PATH="$PATH" T3CODE_THREAD_ID=thread-1 \
-      BASH_ENV=${loginEnvironment.BASH_ENV} \
+      BASH_ENV="$hook" \
       dash -lc ". '$loginProfile'" || fail "dash -l failed on /etc/profile with BASH_ENV set"
 
     unrelated_env="$TMPDIR/unrelated-bash-env.sh"
@@ -331,7 +346,7 @@ pkgs.runCommandCC "nix-agent-profile-module-check"
     # when __ETC_PROFILE_DONE is unset, which runs the loginShellInit bridge.
     echo ". $loginProfile" >"$TMPDIR/home/.bashrc"
     env -i HOME="$TMPDIR/home" USER=builder PATH="$PATH" T3CODE_THREAD_ID=thread-1 \
-      BASH_ENV=${loginEnvironment.BASH_ENV} SHELL=${loginEnvironment.SHELL} \
+      BASH_ENV="$hook" SHELL=${loginEnvironment.SHELL} \
       "$TMPDIR/socket-stdin" ${loginEnvironment.SHELL} -c \
       'printf "%s\n" "$NIX_AGENT_PROFILE_PATH" "$PATH"' >"$TMPDIR/socket-out"
     { read -r sock_profile; read -r sock_path; } <"$TMPDIR/socket-out"
