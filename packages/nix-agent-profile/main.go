@@ -25,6 +25,7 @@ const profileVar = "NIX_AGENT_PROFILE_PATH"
 
 const usage = `Usage: nix-agent-profile <subcommand> [args...]
        nix-agent-profile develop [--replace] [installable] | develop --clear
+       nix-agent-profile fork
 
 Runs 'nix profile <subcommand>' on the profile at $NIX_AGENT_PROFILE_PATH.
 Subcommands and arguments are those of 'nix profile', except --profile.
@@ -35,11 +36,16 @@ started afterwards. Run it again when the dev shell definition changes.
 A dev shell of another project is only replaced with --replace. 'develop --clear'
 removes it.
 
+'fork' copies the active packages and dev shell to a separate profile and prints the
+path of its activation script. Changes to the copy do not affect the thread. Use it in
+a subagent that shares the thread. Start each command with '. <path> &&'.
+
 Examples:
   nix-agent-profile add nixpkgs#ripgrep
   nix-agent-profile list
   nix-agent-profile remove ripgrep
   nix-agent-profile develop
+  nix-agent-profile fork
 `
 
 // exitError ends the program with a status and no message of its own.
@@ -81,7 +87,7 @@ func run(args []string) error {
 		}
 	}
 	if len(args) == 1 && isHelp(args[0]) {
-		if subcommand == "develop" {
+		if subcommand == "develop" || subcommand == "fork" {
 			fmt.Print(usage)
 			return nil
 		}
@@ -95,6 +101,8 @@ func run(args []string) error {
 	switch subcommand {
 	case "develop":
 		return t.develop(args)
+	case "fork":
+		return t.fork(args)
 	case "add", "install":
 		if err := t.create(); err != nil {
 			return err

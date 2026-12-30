@@ -120,6 +120,8 @@ pkgs.runCommand "nix-agent-profile-cli-check"
     }
 
     section "usage"
+    expect_ok "fork --help without a profile" nix-agent-profile fork --help
+    grep -q "activation script" "$out_file" || fail "fork --help: no usage on stdout"
     for flag in --help -h; do
       expect_ok "$flag without a profile" nix-agent-profile "$flag"
       grep -qi usage "$out_file" || fail "$flag: no usage on stdout"

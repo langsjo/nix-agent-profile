@@ -25,6 +25,7 @@ func (t thread) checkProject(project string) error {
 	}
 	return fmt.Errorf("this thread's dev shell belongs to %s\n"+
 		"Run a command in this project's dev shell:  nix develop -c <command>\n"+
+		"Get a separate profile, as a subagent:      nix-agent-profile fork\n"+
 		"Or replace it for the whole thread:         nix-agent-profile develop --replace", current)
 }
 

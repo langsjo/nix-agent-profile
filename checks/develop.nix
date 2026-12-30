@@ -323,6 +323,94 @@ pkgs.runCommand "nix-agent-profile-develop-check"
     expect_ok "clear without a dev shell" 'nix-agent-profile develop --clear'
     [[ ! -e "$thread_dir" ]] || fail "clear created the thread directory"
 
+    section "fork"
+    use_thread forked
+    main_dir="$thread_dir"
+    # new_fork [PREFIX]: forks the thread, or what PREFIX activates.
+    new_fork() {
+      in_shell "''${1:-} nix-agent-profile fork" 2>"$err_file" || fail "fork: $(cat "$err_file")"
+    }
+    # snapshot DIR: everything that a change to the profile or dev shell affects.
+    snapshot() {
+      find "$1" ! -name .lock -printf '%P %l\n' | sort
+      cat "$1/devshell/env"
+    }
+    cat >variant.nix <<'EOF'
+    {
+      MY_VAR = "main";
+      shellHook = '''export PATH="$PWD/scripts:$PATH"''';
+    }
+    EOF
+    expect_ok "add before fork" "nix-agent-profile add '$flake#tool'"
+    expect_ok "develop before fork" 'nix-agent-profile develop'
+    before="$(snapshot "$main_dir")"
+    activate="$(new_fork)"
+    fork_dir="$(dirname "$activate")"
+    grep -qF "$activate" "$err_file" || fail "fork: no instructions: $(cat "$err_file")"
+    assert_eq "fork: location" "$(dirname "$fork_dir")" "$(dirname "$main_dir")"
+    assert_eq "fork: mode" "$(stat -c %a "$fork_dir")" 700
+    in_fork() { in_shell ". '$activate' && { $1; }"; }
+
+    assert_eq "fork: profile path" "$(in_fork 'echo "$NIX_AGENT_PROFILE_PATH"')" "$fork_dir/profile"
+    assert_eq "fork: nested shell" \
+      "$(in_fork "$bash -c 'echo \"\$NIX_AGENT_PROFILE_PATH \$MY_VAR\"'")" "$fork_dir/profile main"
+    assert_eq "fork: copied variables and commands" "$(in_fork 'echo "$MY_VAR"; tool; "it'"'"'s local" a')" \
+      $'main\ntool-from-devshell\n'"$project/scripts/it's local|a|"
+    assert_eq "fork: copied package" "$("$fork_dir/profile/bin/tool")" tool-from-profile
+    if in_fork 'echo "$PATH"' | grep -qF "$main_dir"; then
+      fail "fork: the thread's directories are in PATH"
+    fi
+    assert_eq "fork: activation output" "$(in_fork : 2>&1)" ""
+    assert_eq "fork: strict mode" "$(in_shell "set -euo pipefail; . '$activate'; echo ok")" ok
+
+    # The copied dev shell does not count as one that other agents use.
+    in_fork "cd '$other' && nix-agent-profile develop && nix-agent-profile remove tool" 2>"$err_file" \
+      || fail "change the fork: $(cat "$err_file")"
+    assert_eq "changed fork" "$(in_fork 'echo "$MY_VAR"')" other
+    [[ ! -e "$fork_dir/profile/bin/tool" ]] || fail "package was not removed from the fork"
+    assert_eq "thread after changing the fork" "$(snapshot "$main_dir")" "$before"
+    assert_eq "thread variables" "$(in_shell 'echo "$MY_VAR"')" main
+
+    # The store paths of a fork stay alive without those of the thread.
+    second="$(new_fork)"
+    nested="$(new_fork ". '$activate' &&")"
+    expect_ok "clear the thread" 'nix-agent-profile develop --clear; nix-agent-profile remove tool; nix-agent-profile wipe-history'
+    nix-store --gc >/dev/null 2>&1
+    assert_eq "second fork after garbage collection" "$(in_shell ". '$second' && echo \"\$MY_VAR\" && tool")" \
+      $'main\ntool-from-devshell'
+    assert_eq "second fork's package" "$("$(dirname "$second")/profile/bin/tool")" tool-from-profile
+    assert_eq "fork of a fork" "$(in_shell ". '$nested' && echo \"\$MY_VAR\"")" other
+
+    section "fork that cannot be activated"
+    for command in "T3CODE_THREAD_ID=another; . '$second' && echo ran" \
+      "rm '$second'; . '$second' && echo ran"; do
+      if output="$(in_shell "$command" 2>"$err_file")"; then
+        fail "$command: succeeded"
+      fi
+      assert_eq "$command" "$output" ""
+      [[ -s "$err_file" ]] || fail "$command: no message"
+    done
+
+    section "fork of an unused thread"
+    use_thread unused-fork
+    activate="$(new_fork)"
+    [[ ! -e "$thread_dir" ]] || fail "fork created the thread directory"
+    in_fork "nix-agent-profile add '$flake#tool'" 2>"$err_file" || fail "add to an empty fork: $(cat "$err_file")"
+    assert_eq "tool in the fork" "$(in_fork tool)" tool-from-profile
+    assert_eq "tool in the thread" "$(in_shell 'type -P tool || echo none')" none
+
+    section "failed fork"
+    dirs="$(ls "$(dirname "$main_dir")")"
+    expect_error "fork with arguments" 'nix-agent-profile fork x'
+    expect_error "fork without the hook" 'unset BASH_ENV; nix-agent-profile fork'
+    use_thread main
+    mkdir "$TMPDIR/bad-nix"
+    printf '#!%s\nexit 1\n' "$bash" >"$TMPDIR/bad-nix/nix"
+    chmod +x "$TMPDIR/bad-nix/nix"
+    expect_ok "add before a failed fork" "nix-agent-profile add '$flake#tool'"
+    expect_error "fork with a failing nix" "PATH='$TMPDIR/bad-nix':\$PATH; nix-agent-profile fork"
+    assert_eq "directories after failed forks" "$(ls "$(dirname "$main_dir")")" "$dirs"
+
     section "path safety guard"
     use_thread unsafe
     ln -s "$TMPDIR/target" "$thread_dir"

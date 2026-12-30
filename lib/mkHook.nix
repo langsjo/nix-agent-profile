@@ -57,6 +57,7 @@ pkgs.writeText "nix-agent-profile-env.sh" ''
       return 0
     fi
 
+    # The activation script of a fork sets these variables to select its directory.
     if [[ "$_tid" == "''${_NIX_AGENT_PROFILE_TID:-}" ]]; then
       _hash="''${_NIX_AGENT_PROFILE_HASH:-}"
     fi
