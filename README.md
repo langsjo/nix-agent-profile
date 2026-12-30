@@ -63,14 +63,16 @@ activates the copy in the bash shell that sources it:
 ```console
 $ nix-agent-profile fork
 /run/nix-agent-profile/1000/5c0f…/activate
-$ . /run/nix-agent-profile/1000/5c0f…/activate && nix-agent-profile develop
-$ . /run/nix-agent-profile/1000/5c0f…/activate && make
+$ . /run/nix-agent-profile/1000/5c0f…/activate || exit
+$ nix-agent-profile develop
 ```
 
 - The fork starts with the packages and dev shell that are active when it is created. After that,
   changes to the fork and to the thread do not affect each other.
 - An agent that runs each command in its own shell has to activate the fork in every command.
   Commands without it use the thread's profile. Nested shells inherit the fork.
+- `|| exit` ends the shell if activation fails. After `&&`, only the next command would be skipped,
+  and the others would use the thread's profile.
 - `develop` replaces the copied dev shell without `--replace`, whichever project it is from.
 - Running `fork` while a fork is active copies that fork.
 - The profile's earlier generations are not copied, so `rollback` cannot go back past the fork.

@@ -38,7 +38,7 @@ removes it.
 
 'fork' copies the active packages and dev shell to a separate profile and prints the
 path of its activation script. Changes to the copy do not affect the thread. Use it in
-a subagent that shares the thread. Start each command with '. <path> &&'.
+a subagent that shares the thread. Start each command with '. <path> || exit'.
 
 Examples:
   nix-agent-profile add nixpkgs#ripgrep

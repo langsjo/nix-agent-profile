@@ -346,7 +346,7 @@ pkgs.runCommand "nix-agent-profile-develop-check"
     before="$(snapshot "$main_dir")"
     activate="$(new_fork)"
     fork_dir="$(dirname "$activate")"
-    grep -qF "$activate" "$err_file" || fail "fork: no instructions: $(cat "$err_file")"
+    grep -qF ". '$activate' || exit" "$err_file" || fail "fork: no instructions: $(cat "$err_file")"
     assert_eq "fork: location" "$(dirname "$fork_dir")" "$(dirname "$main_dir")"
     assert_eq "fork: mode" "$(stat -c %a "$fork_dir")" 700
     in_fork() { in_shell ". '$activate' && { $1; }"; }
@@ -382,8 +382,10 @@ pkgs.runCommand "nix-agent-profile-develop-check"
     assert_eq "fork of a fork" "$(in_shell ". '$nested' && echo \"\$MY_VAR\"")" other
 
     section "fork that cannot be activated"
-    for command in "T3CODE_THREAD_ID=another; . '$second' && echo ran" \
-      "rm '$second'; . '$second' && echo ran"; do
+    for command in "T3CODE_THREAD_ID=another; . '$second' || exit
+    echo ran" \
+      "rm '$second'; . '$second' || exit
+    echo ran"; do
       if output="$(in_shell "$command" 2>"$err_file")"; then
         fail "$command: succeeded"
       fi

@@ -57,7 +57,7 @@ func (t thread) fork(args []string) error {
 		return errors.Join(err, os.RemoveAll(f.dir))
 	}
 	fmt.Fprintf(os.Stderr, "nix-agent-profile: created a separate copy of the active packages and dev shell. "+
-		"Start every command that uses it with:\n  . %s && <command>\n", quote(activate))
+		"Make this the first line of every command that uses it:\n  . %s || exit\n", quote(activate))
 	fmt.Println(activate)
 	return nil
 }
@@ -154,8 +154,8 @@ func copyFile(from, to string) error {
 }
 
 // activateScript returns bash code that switches a shell to f. It fails if the
-// hook did not select f, so that 'activate && command' does not run the command
-// with the profile of the thread.
+// hook did not select f, so that 'activate || exit' keeps the commands after it from
+// running with the profile of the thread.
 func activateScript(f thread, id, tid, hook string) string {
 	return fmt.Sprintf(`export %s=%s %s=%s
 . %s
